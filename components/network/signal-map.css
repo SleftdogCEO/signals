@@ -1,0 +1,169 @@
+/* HUD styling for the Signal network map. Everything is scoped under .signal-map. */
+
+.signal-map {
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.08), 0 30px 80px -30px rgba(14, 116, 240, 0.55);
+}
+
+.signal-map .sm-panel {
+  background: rgba(4, 10, 24, 0.82);
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  border-radius: 12px;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 0 24px -8px rgba(34, 211, 238, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.03);
+}
+
+.signal-map .sm-detail {
+  top: 4.25rem;
+  right: 4rem;
+  width: 360px;
+  max-height: calc(100% - 7.5rem);
+  animation: sm-slide-in 0.35s ease-out;
+}
+
+@media (max-width: 899px) {
+  .signal-map .sm-detail {
+    top: auto;
+    left: 0.75rem;
+    right: 0.75rem;
+    bottom: 0.75rem;
+    width: auto;
+    max-height: 46%;
+    z-index: 15;
+  }
+}
+
+.signal-map .sm-tip {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 12;
+  pointer-events: none;
+  max-width: 260px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(4, 10, 24, 0.92);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  box-shadow: 0 0 18px -4px rgba(34, 211, 238, 0.6);
+  transition: opacity 0.15s ease;
+}
+
+.signal-map .sm-ctrl {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  color: #cffafe;
+  background: rgba(4, 10, 24, 0.82);
+  border: 1px solid rgba(34, 211, 238, 0.3);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  transition: all 0.15s ease;
+}
+
+.signal-map .sm-ctrl:hover {
+  color: #fff;
+  border-color: rgba(34, 211, 238, 0.8);
+  box-shadow: 0 0 16px -2px rgba(34, 211, 238, 0.7);
+}
+
+.signal-map .sm-ctrl-on {
+  color: #04121f;
+  background: #22d3ee;
+  border-color: #a5f3fc;
+  box-shadow: 0 0 18px -2px rgba(34, 211, 238, 0.9);
+}
+
+.signal-map .sm-ctrl-on:hover {
+  color: #04121f;
+}
+
+.signal-map .sm-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: #34d399;
+  box-shadow: 0 0 10px #34d399;
+  animation: sm-blink 1.6s ease-in-out infinite;
+}
+
+/* Screen effects: darkened edges, a slow scan line, corner brackets */
+.signal-map .sm-vignette,
+.signal-map .sm-scan {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.signal-map .sm-vignette {
+  background:
+    radial-gradient(ellipse at center, transparent 55%, rgba(2, 6, 23, 0.7) 100%),
+    linear-gradient(to bottom, rgba(2, 6, 23, 0.55) 0%, transparent 16%, transparent 84%, rgba(2, 6, 23, 0.6) 100%);
+}
+
+.signal-map .sm-scan {
+  background: linear-gradient(to bottom, transparent 0%, rgba(34, 211, 238, 0.07) 50%, transparent 100%);
+  height: 30%;
+  animation: sm-scan 7s linear infinite;
+}
+
+.signal-map .sm-corner {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  z-index: 6;
+  pointer-events: none;
+  border: 2px solid rgba(34, 211, 238, 0.75);
+}
+
+.signal-map .sm-tl { top: 6px; left: 6px; border-right: 0; border-bottom: 0; border-top-left-radius: 10px; }
+.signal-map .sm-tr { top: 6px; right: 6px; border-left: 0; border-bottom: 0; border-top-right-radius: 10px; }
+.signal-map .sm-bl { bottom: 6px; left: 6px; border-right: 0; border-top: 0; border-bottom-left-radius: 10px; }
+.signal-map .sm-br { bottom: 6px; right: 6px; border-left: 0; border-top: 0; border-bottom-right-radius: 10px; }
+
+.signal-map .sm-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(34, 211, 238, 0.4) transparent;
+}
+
+/* Map credit line, restyled to match */
+.signal-map .maplibregl-ctrl-attrib {
+  background: rgba(4, 10, 24, 0.75);
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.signal-map .maplibregl-ctrl-attrib a {
+  color: #a5d8ff;
+}
+
+.signal-map .maplibregl-ctrl-attrib-button {
+  filter: invert(1);
+  opacity: 0.6;
+}
+
+@keyframes sm-scan {
+  from { transform: translateY(-100%); }
+  to { transform: translateY(340%); }
+}
+
+@keyframes sm-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@keyframes sm-slide-in {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .signal-map .sm-scan,
+  .signal-map .sm-live-dot,
+  .signal-map .sm-detail {
+    animation: none;
+  }
+}
