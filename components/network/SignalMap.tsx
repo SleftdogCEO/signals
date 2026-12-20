@@ -16,9 +16,9 @@ import {
   Box,
   Square,
   X,
-  List,
   ChevronLeft,
   Loader2,
+  Search,
 } from "lucide-react"
 import "maplibre-gl/dist/maplibre-gl.css"
 import "./signal-map.css"
@@ -97,6 +97,34 @@ function arc(from: LngLat, to: LngLat, bend = 0.16): LngLat[] {
   return out
 }
 
+/** The first part of a link, so it can be drawn out over time. `p` runs 0 to 1. */
+function partial(coords: LngLat[], p: number): LngLat[] {
+  if (p >= 1) return coords
+  if (p <= 0) return []
+  const f = p * (coords.length - 1)
+  const k = Math.floor(f)
+  const u = f - k
+  const out = coords.slice(0, k + 1)
+  if (u > 0.001) {
+    const a = coords[k]
+    const b = coords[k + 1]
+    out.push([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u])
+  }
+  return out.length >= 2 ? out : []
+}
+
+const clamp01 = (x: number) => Math.max(0, Math.min(1, x))
+const easeOut = (x: number) => 1 - Math.pow(1 - x, 3)
+const LINK_DRAW_MS = 900
+const ACTIVE_DRAW_MS = 1500
+
+interface Link { id: string; color: string; coords: LngLat[] }
+const linkFeature = (l: Link, coords: LngLat[]): GeoJSON.Feature => ({
+  type: "Feature",
+  properties: { id: l.id, color: l.color },
+  geometry: { type: "LineString", coordinates: coords },
+})
+
 const fc = (features: GeoJSON.Feature[]): GeoJSON.FeatureCollection => ({ type: "FeatureCollection", features })
 
 export default function SignalMap({
@@ -121,6 +149,7 @@ export default function SignalMap({
   const [tilted, setTilted] = useState(true)
   const [fullscreen, setFullscreen] = useState(false)
   const [listOpen, setListOpen] = useState(false)
+  const [query, setQuery] = useState("")
 
   const valid = useMemo(
     () =>
@@ -141,7 +170,7 @@ export default function SignalMap({
   live.current.orbit = orbit
 
   const links = useMemo(() => {
-    if (!center) return [] as { id: string; color: string; coords: LngLat[] }[]
+    if (!center) return [] as Link[]
     return valid.slice(0, MAX_LINKS).map((p, i) => ({
       id: p.id,
       color: scoreColor(p.score),
@@ -150,6 +179,22 @@ export default function SignalMap({
   }, [valid, center])
   const linksRef = useRef(links)
   linksRef.current = links
+
+  const ranked = useMemo(() => valid.map((p, i) => ({ p, rank: i + 1 })), [valid])
+  const results = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return ranked
+    return ranked.filter(({ p }) => p.name.toLowerCase().includes(q) || (p.subtitle ?? "").toLowerCase().includes(q))
+  }, [ranked, query])
+
+  // Link drawing: links draw out from the center one by one, and the selected
+  // practice's link draws again in white while the camera flies to it.
+  const anim = useRef({ revealing: false, revealAt: 0, activeId: null as string | null, activeAt: 0, activeDone: true })
+  const startReveal = useCallback((delayMs: number) => {
+    if (live.current.reduced) return
+    anim.current.revealing = true
+    anim.current.revealAt = performance.now() + delayMs
+  }, [])
 
   const sidePadding = useCallback(() => {
     const w = wrapRef.current?.clientWidth ?? 0
@@ -202,15 +247,14 @@ export default function SignalMap({
           : [],
       ),
     )
+    // While links are drawing in, the animation loop fills this source.
     ;(map.getSource("sm-links") as GeoJSONSource).setData(
-      fc(
-        linksRef.current.map((l) => ({
-          type: "Feature",
-          properties: { id: l.id, color: l.color },
-          geometry: { type: "LineString", coordinates: l.coords },
-        })),
-      ),
+      fc(anim.current.revealing ? [] : linksRef.current.map((l) => linkFeature(l, l.coords))),
     )
+    const active = anim.current.activeId ? linksRef.current.find((l) => l.id === anim.current.activeId) : null
+    if (anim.current.activeDone || !active) {
+      ;(map.getSource("sm-active") as GeoJSONSource).setData(fc(active ? [linkFeature(active, active.coords)] : []))
+    }
     rebuildBeams()
   }, [centerLabel, rebuildBeams])
 
@@ -248,7 +292,14 @@ export default function SignalMap({
     const map = mapRef.current
     if (!map) return
     map.setFilter("sm-selected-ring", ["==", ["get", "id"], id ?? ""])
-    map.setFilter("sm-link-active", ["==", ["get", "id"], id ?? ""])
+    const link = id ? linksRef.current.find((l) => l.id === id) ?? null : null
+    const an = anim.current
+    an.activeId = link ? link.id : null
+    an.activeAt = performance.now()
+    an.activeDone = !link || live.current.reduced
+    ;(map.getSource("sm-active") as GeoJSONSource | undefined)?.setData(
+      fc(link && live.current.reduced ? [linkFeature(link, link.coords)] : []),
+    )
     const p = id ? live.current.valid.find((v) => v.id === id) : null
     if (!p) return
     live.current.flying = true
@@ -301,6 +352,7 @@ export default function SignalMap({
           if (cancelled || !map) return
           const empty = fc([])
           map.addSource("sm-links", { type: "geojson", data: empty, lineMetrics: true })
+          map.addSource("sm-active", { type: "geojson", data: empty })
           map.addSource("sm-pulses", { type: "geojson", data: empty })
           map.addSource("sm-points", { type: "geojson", data: empty })
           map.addSource("sm-you", { type: "geojson", data: empty })
@@ -324,8 +376,7 @@ export default function SignalMap({
             },
           })
           map.addLayer({
-            id: "sm-link-active", type: "line", source: "sm-links",
-            filter: ["==", ["get", "id"], ""],
+            id: "sm-link-active", type: "line", source: "sm-active",
             layout: { "line-cap": "round" },
             paint: { "line-color": "#ffffff", "line-width": 3, "line-blur": 1, "line-opacity": 0.95 },
           })
@@ -413,6 +464,7 @@ export default function SignalMap({
             paint: { "text-color": "#ffffff", "text-halo-color": "#1d4ed8", "text-halo-width": 2 },
           })
 
+          startReveal(1700)
           syncData()
           setReady(true)
           flyHome(true)
@@ -472,6 +524,30 @@ export default function SignalMap({
             map.setBearing(map.getBearing() + dt * (s.selectedId ? 5 : 2.2))
           }
           if (s.reduced) return
+          const ls = linksRef.current
+          const an = anim.current
+          const stagger = Math.min(45, 2600 / Math.max(ls.length, 1))
+          const drawn = (i: number) =>
+            an.revealing ? clamp01((now - an.revealAt - i * stagger) / LINK_DRAW_MS) : 1
+          if (an.revealing) {
+            const feats: GeoJSON.Feature[] = []
+            let done = true
+            for (let i = 0; i < ls.length; i++) {
+              const p = drawn(i)
+              if (p < 1) done = false
+              const coords = partial(ls[i].coords, easeOut(p))
+              if (coords.length) feats.push(linkFeature(ls[i], coords))
+            }
+            ;(map.getSource("sm-links") as GeoJSONSource | undefined)?.setData(fc(feats))
+            if (done) an.revealing = false
+          }
+          if (an.activeId && !an.activeDone) {
+            const l = ls.find((x) => x.id === an.activeId)
+            const p = clamp01((now - an.activeAt) / ACTIVE_DRAW_MS)
+            const coords = l ? partial(l.coords, easeOut(p)) : []
+            ;(map.getSource("sm-active") as GeoJSONSource | undefined)?.setData(fc(l && coords.length ? [linkFeature(l, coords)] : []))
+            if (p >= 1 || !l) an.activeDone = true
+          }
           const t = now / 1000
           const a = (t % 2.6) / 2.6
           const b = ((t + 1.3) % 2.6) / 2.6
@@ -482,9 +558,9 @@ export default function SignalMap({
           map.setPaintProperty("sm-you-ring", "circle-radius", 14 + a * 40)
           map.setPaintProperty("sm-you-ring", "circle-stroke-opacity", 0.9 * (1 - a))
           if (frame++ % 2 === 0) {
-            const ls = linksRef.current
             const feats: GeoJSON.Feature[] = []
             for (let i = 0; i < ls.length; i++) {
+              if (drawn(i) < 1) continue
               const f = ((t * 0.28 + i * 0.137) % 1) * ARC_STEPS
               const k = Math.floor(f)
               const p0 = ls[i].coords[k]
@@ -529,6 +605,7 @@ export default function SignalMap({
   useEffect(() => {
     if (!ready) return
     if (firstData.current) { firstData.current = false; return }
+    startReveal(500)
     syncData()
     flyHome()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -602,7 +679,7 @@ export default function SignalMap({
             className="flex items-center gap-2 text-sm font-bold uppercase tracking-wider text-cyan-200 hover:text-white"
             aria-expanded={listOpen}
           >
-            {listOpen ? <ChevronLeft className="h-4 w-4" /> : <List className="h-4 w-4" />}
+            {listOpen ? <ChevronLeft className="h-4 w-4" /> : <Search className="h-4 w-4" />}
             <span className="sm-live-dot" />
             {valid.length} {valid.length === 1 ? "practice" : "practices"} in range
           </button>
@@ -620,8 +697,32 @@ export default function SignalMap({
           <p className="border-b border-cyan-400/20 px-3 py-2 text-xs font-bold uppercase tracking-[0.2em] text-cyan-300/80">
             Ranked by match
           </p>
+          <form
+            className="flex items-center gap-2 border-b border-cyan-400/20 px-3 py-2"
+            onSubmit={(e) => {
+              e.preventDefault()
+              const first = results[0]
+              if (!first) return
+              select(first.p.id)
+              if ((wrapRef.current?.clientWidth ?? 0) < 900) setListOpen(false)
+            }}
+          >
+            <Search className="h-4 w-4 flex-shrink-0 text-cyan-300/80" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Find a practice"
+              aria-label="Find a practice"
+              autoFocus={(wrapRef.current?.clientWidth ?? 0) >= 900}
+              className="w-full bg-transparent text-base text-white placeholder:text-slate-500 focus:outline-none"
+            />
+          </form>
           <div className="sm-scroll flex-1 overflow-y-auto p-1.5">
-            {valid.map((p, i) => (
+            {results.length === 0 && (
+              <p className="px-2.5 py-3 text-sm text-slate-400">No practice matches that name.</p>
+            )}
+            {results.map(({ p, rank }) => (
               <button
                 key={p.id}
                 type="button"
@@ -630,7 +731,7 @@ export default function SignalMap({
                   p.id === selectedId ? "bg-cyan-400/15" : "hover:bg-white/5"
                 }`}
               >
-                <span className="w-5 font-mono text-xs text-slate-500">{i + 1}</span>
+                <span className="w-5 font-mono text-xs text-slate-500">{rank}</span>
                 <span className="h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: scoreColor(p.score), boxShadow: `0 0 8px ${scoreColor(p.score)}` }} />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm font-semibold text-white">{p.name}</span>
