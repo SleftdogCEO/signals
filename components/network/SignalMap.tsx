@@ -19,10 +19,15 @@ import {
   ChevronLeft,
   Loader2,
   Search,
+  Play,
+  Pause,
+  Volume2,
+  VolumeX,
 } from "lucide-react"
 import "maplibre-gl/dist/maplibre-gl.css"
 import "./signal-map.css"
 import { buildSignalMapStyle } from "@/lib/signal-map-style"
+import { playCue, unlockAudio } from "@/lib/signal-map-audio"
 
 export interface SignalMapPoint {
   id: string
@@ -117,6 +122,19 @@ const clamp01 = (x: number) => Math.max(0, Math.min(1, x))
 const easeOut = (x: number) => 1 - Math.pow(1 - x, 3)
 const LINK_DRAW_MS = 900
 const ACTIVE_DRAW_MS = 1500
+/** How long a beam takes to rise when its practice is discovered. */
+const GROW_MS = 800
+const BURST_MS = 1200
+/** Flying the camera within this many screen pixels of a practice discovers it. */
+const DISCOVER_PX = 110
+const DISCOVER_ZOOM = 13.2
+const TOUR_STOPS = 8
+const TOUR_DWELL_MS = 2600
+const RADAR_PX = 132
+const FLY_KEYS = new Set([
+  "w", "a", "s", "d", "q", "e", "r", "f", "=", "+", "-", "_",
+  "arrowup", "arrowdown", "arrowleft", "arrowright", "shift",
+])
 
 interface Link { id: string; color: string; coords: LngLat[] }
 const linkFeature = (l: Link, coords: LngLat[]): GeoJSON.Feature => ({
@@ -150,6 +168,11 @@ export default function SignalMap({
   const [fullscreen, setFullscreen] = useState(false)
   const [listOpen, setListOpen] = useState(false)
   const [query, setQuery] = useState("")
+  const [sound, setSound] = useState(false)
+  const [touring, setTouring] = useState(false)
+  const [foundCount, setFoundCount] = useState(0)
+  const [toast, setToast] = useState<{ key: number; title: string; sub?: string } | null>(null)
+  const radarRef = useRef<HTMLCanvasElement>(null)
 
   const valid = useMemo(
     () =>
@@ -163,7 +186,8 @@ export default function SignalMap({
   const hovered = hoveredId ? byId.get(hoveredId) ?? null : null
 
   // Live values the animation loop and map handlers read without re-binding.
-  const live = useRef({ valid, center, selectedId, orbit, flying: false, reduced: false })
+  const live = useRef({ valid, center, selectedId, orbit, flying: false, reduced: false, sound: false, touring: false })
+  live.current.sound = sound
   live.current.valid = valid
   live.current.center = center
   live.current.selectedId = selectedId
@@ -196,6 +220,27 @@ export default function SignalMap({
     anim.current.revealAt = performance.now() + delayMs
   }, [])
 
+  // Game layer: discovery, keyboard flight, guided tour.
+  const found = useRef(new Set<string>())
+  const foundAt = useRef(new Map<string, number>())
+  const growUntil = useRef(0)
+  const bursts = useRef<{ lng: number; lat: number; color: string; at: number }[]>([])
+  const keys = useRef(new Set<string>())
+  const vel = useRef({ x: 0, y: 0, rot: 0, pitch: 0, zoom: 0 })
+  const tour = useRef({ ids: [] as string[], idx: -1, waitUntil: 0 })
+  const lastHover = useRef<string | null>(null)
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const cue = useCallback((c: Parameters<typeof playCue>[0]) => {
+    if (live.current.sound) playCue(c)
+  }, [])
+  const showToast = useCallback((title: string, sub?: string) => {
+    setToast({ key: performance.now(), title, sub })
+    if (toastTimer.current) clearTimeout(toastTimer.current)
+    toastTimer.current = setTimeout(() => setToast(null), 2800)
+  }, [])
+  useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current) }, [])
+
   const sidePadding = useCallback(() => {
     const w = wrapRef.current?.clientWidth ?? 0
     return w >= 900 ? { top: 0, bottom: 0, left: 0, right: 380 } : { top: 0, bottom: 260, left: 0, right: 0 }
@@ -207,6 +252,7 @@ export default function SignalMap({
     if (!map || !map.getSource("sm-beams")) return
     const { valid, center, selectedId } = live.current
     const zoom = map.getZoom()
+    const now = performance.now()
     const feats: GeoJSON.Feature[] = []
     const add = (id: string, lng: number, lat: number, color: string, px: number, widthPx: number, kind: string) => {
       const mpp = metersPerPixel(zoom, lat)
@@ -218,7 +264,10 @@ export default function SignalMap({
     }
     for (const p of valid) {
       const isSel = p.id === selectedId
-      const px = (46 + (p.score ?? 60) * 0.9) * (isSel ? 1.6 : 1)
+      // Undiscovered practices show a half-height beam that rises when found.
+      const at = foundAt.current.get(p.id)
+      const grown = at == null ? 0 : easeOut(clamp01((now - at) / GROW_MS))
+      const px = (46 + (p.score ?? 60) * 0.9) * (0.5 + 0.5 * grown) * (isSel ? 1.6 : 1)
       const color = isSel ? "#ffffff" : scoreColor(p.score)
       add(p.id, p.lng, p.lat, color, px, isSel ? 3.4 : 2.2, "core")
       add(p.id, p.lng, p.lat, scoreColor(p.score), px * 0.82, isSel ? 10 : 6.5, "halo")
@@ -236,7 +285,7 @@ export default function SignalMap({
     const { valid, center } = live.current
     const pts: GeoJSON.Feature[] = valid.map((p) => ({
       type: "Feature",
-      properties: { id: p.id, name: p.name, color: scoreColor(p.score), score: p.score ?? 0 },
+      properties: { id: p.id, name: p.name, color: scoreColor(p.score), score: p.score ?? 0, found: found.current.has(p.id) ? 1 : 0 },
       geometry: { type: "Point", coordinates: [p.lng, p.lat] },
     }))
     ;(map.getSource("sm-points") as GeoJSONSource).setData(fc(pts))
@@ -257,6 +306,32 @@ export default function SignalMap({
     }
     rebuildBeams()
   }, [centerLabel, rebuildBeams])
+
+  /** Marks a practice as found. Returns true the first time. */
+  const discover = useCallback((id: string) => {
+    if (found.current.has(id)) return false
+    const p = live.current.valid.find((v) => v.id === id)
+    if (!p) return false
+    const now = performance.now()
+    found.current.add(id)
+    foundAt.current.set(id, now)
+    growUntil.current = now + GROW_MS
+    if (!live.current.reduced) bursts.current.push({ lng: p.lng, lat: p.lat, color: scoreColor(p.score), at: now })
+    const total = live.current.valid.length
+    const all = found.current.size >= total
+    setFoundCount(found.current.size)
+    if (all) showToast("Network fully explored", `All ${total} practices found`)
+    else showToast("Practice discovered", p.name)
+    cue(all ? "complete" : "discover")
+    syncData()
+    return true
+  }, [cue, showToast, syncData])
+
+  const stopTour = useCallback(() => {
+    if (!live.current.touring) return
+    live.current.touring = false
+    setTouring(false)
+  }, [])
 
   const flyHome = useCallback((intro = false) => {
     const map = mapRef.current
@@ -285,9 +360,11 @@ export default function SignalMap({
     })
   }, [])
 
-  const select = useCallback((id: string | null) => {
+  const select = useCallback((id: string | null, fromTour = false) => {
+    if (!fromTour) stopTour()
     setSelectedId(id)
     live.current.selectedId = id
+    if (id && !discover(id)) cue("select")
     rebuildBeams()
     const map = mapRef.current
     if (!map) return
@@ -313,7 +390,26 @@ export default function SignalMap({
       duration: live.current.reduced ? 0 : 2600,
       essential: true,
     })
-  }, [rebuildBeams, sidePadding])
+  }, [rebuildBeams, sidePadding, discover, stopTour, cue])
+
+  const toggleTour = useCallback(() => {
+    if (live.current.touring) {
+      stopTour()
+      return
+    }
+    const ids = live.current.valid.slice(0, TOUR_STOPS).map((p) => p.id)
+    if (!ids.length) return
+    tour.current = { ids, idx: -1, waitUntil: 0 }
+    live.current.touring = true
+    setTouring(true)
+    setTilted(true)
+    setOrbit(true)
+    cue("tour")
+  }, [stopTour, cue])
+
+  // Handlers bound once inside the map read the latest game callbacks through this ref.
+  const fx = useRef({ discover, stopTour, flyHome, cue })
+  fx.current = { discover, stopTour, flyHome, cue }
 
   // Build the map once.
   useEffect(() => {
@@ -343,6 +439,8 @@ export default function SignalMap({
           canvasContextAttributes: { antialias: true },
         })
         mapRef.current = map
+        // The component runs its own flight keys, so the built-in ones are off.
+        map.keyboard.disable()
         map.on("error", (e) => {
           // Tile hiccups are fine; a dead WebGL context is not.
           if (String(e?.error?.message || "").toLowerCase().includes("webgl")) setFailed(true)
@@ -357,6 +455,7 @@ export default function SignalMap({
           map.addSource("sm-points", { type: "geojson", data: empty })
           map.addSource("sm-you", { type: "geojson", data: empty })
           map.addSource("sm-beams", { type: "geojson", data: empty })
+          map.addSource("sm-bursts", { type: "geojson", data: empty })
 
           // Referral links: soft glow, thin core, and a brighter line for the selected practice.
           map.addLayer({
@@ -425,6 +524,16 @@ export default function SignalMap({
             },
           })
 
+          // Shockwave when a practice is discovered.
+          map.addLayer({
+            id: "sm-burst", type: "circle", source: "sm-bursts",
+            paint: {
+              "circle-radius": ["get", "r"], "circle-color": "rgba(0,0,0,0)",
+              "circle-stroke-color": ["get", "color"], "circle-stroke-width": 3, "circle-stroke-opacity": ["get", "o"],
+              "circle-pitch-alignment": "map",
+            },
+          })
+
           // Light beams.
           map.addLayer({
             id: "sm-beam-halo", type: "fill-extrusion", source: "sm-beams",
@@ -440,7 +549,13 @@ export default function SignalMap({
           // Clickable dot + name on top of everything.
           map.addLayer({
             id: "sm-dot", type: "circle", source: "sm-points",
-            paint: { "circle-radius": 6, "circle-color": ["get", "color"], "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 },
+            paint: {
+              "circle-radius": ["case", ["==", ["get", "found"], 1], 6, 4.5],
+              "circle-color": ["get", "color"],
+              "circle-opacity": ["case", ["==", ["get", "found"], 1], 1, 0.7],
+              "circle-stroke-color": "#ffffff", "circle-stroke-width": 2,
+              "circle-stroke-opacity": ["case", ["==", ["get", "found"], 1], 1, 0.4],
+            },
           })
           map.addLayer({
             id: "sm-you-dot", type: "circle", source: "sm-you",
@@ -453,7 +568,10 @@ export default function SignalMap({
               "text-offset": [0, 1.2], "text-anchor": "top", "text-max-width": 11,
               "symbol-sort-key": ["-", 100, ["get", "score"]],
             },
-            paint: { "text-color": "#f1f5f9", "text-halo-color": "#020617", "text-halo-width": 2 },
+            paint: {
+              "text-color": "#f1f5f9", "text-halo-color": "#020617", "text-halo-width": 2,
+              "text-opacity": ["case", ["==", ["get", "found"], 1], 1, 0.6],
+            },
           })
           map.addLayer({
             id: "sm-you-label", type: "symbol", source: "sm-you",
@@ -476,11 +594,16 @@ export default function SignalMap({
           const id = e.features?.[0]?.properties?.id as string | undefined
           if (!id || !map) return
           map.getCanvas().style.cursor = "pointer"
+          if (lastHover.current !== id) {
+            lastHover.current = id
+            fx.current.cue("hover")
+          }
           setHoveredId(id)
           if (tipRef.current) tipRef.current.style.transform = `translate(${e.point.x + 16}px, ${e.point.y - 12}px)`
         }
         const onLeave = () => {
           if (map) map.getCanvas().style.cursor = ""
+          lastHover.current = null
           setHoveredId(null)
         }
         for (const layer of HIT) {
@@ -493,7 +616,7 @@ export default function SignalMap({
           selectRef.current(hit ? (hit.properties?.id as string) : null)
         })
         // Any hands-on camera move stops the auto-orbit.
-        const stopOrbit = () => setOrbit(false)
+        const stopOrbit = () => { setOrbit(false); fx.current.stopTour() }
         map.on("dragstart", stopOrbit)
         map.on("wheel", stopOrbit)
         map.on("touchstart", stopOrbit)
@@ -520,10 +643,90 @@ export default function SignalMap({
           last = now
           if (!map || document.hidden || !map.getLayer("sm-ring-a")) return
           const s = live.current
-          if (s.orbit && !s.flying && !s.reduced) {
+
+          // Keyboard flight: velocity eases toward the held keys.
+          const k = keys.current
+          const held = (...names: string[]) => (names.some((n) => k.has(n)) ? 1 : 0)
+          const boost = k.has("shift") ? 2.4 : 1
+          const want = {
+            x: (held("d", "arrowright") - held("a", "arrowleft")) * 520 * boost,
+            y: (held("s", "arrowdown") - held("w", "arrowup")) * 520 * boost,
+            rot: (held("e") - held("q")) * 70,
+            pitch: (held("r") - held("f")) * 45,
+            zoom: (held("=", "+") - held("-", "_")) * 1.3,
+          }
+          const v = vel.current
+          const ease = Math.min(1, dt * 7)
+          v.x += (want.x - v.x) * ease
+          v.y += (want.y - v.y) * ease
+          v.rot += (want.rot - v.rot) * ease
+          v.pitch += (want.pitch - v.pitch) * ease
+          v.zoom += (want.zoom - v.zoom) * ease
+          const flyingByHand =
+            Math.abs(v.x) > 2 || Math.abs(v.y) > 2 || Math.abs(v.rot) > 0.3 || Math.abs(v.pitch) > 0.3 || Math.abs(v.zoom) > 0.01
+          if (flyingByHand) {
+            const c = map.project(map.getCenter())
+            map.jumpTo({
+              center: map.unproject([c.x + v.x * dt, c.y + v.y * dt]),
+              bearing: map.getBearing() + v.rot * dt,
+              pitch: Math.max(0, Math.min(78, map.getPitch() + v.pitch * dt)),
+              zoom: map.getZoom() + v.zoom * dt,
+            })
+          } else if (s.orbit && !s.flying && !s.reduced) {
             map.setBearing(map.getBearing() + dt * (s.selectedId ? 5 : 2.2))
           }
+
+          // Guided tour: fly to each top match, hold, move on, then return home.
+          if (s.touring && !s.flying) {
+            const tr = tour.current
+            if (tr.waitUntil === 0) {
+              tr.waitUntil = now + (tr.idx < 0 ? 0 : TOUR_DWELL_MS)
+            } else if (now >= tr.waitUntil) {
+              tr.idx++
+              tr.waitUntil = 0
+              if (tr.idx >= tr.ids.length) {
+                fx.current.stopTour()
+                selectRef.current(null, true)
+                fx.current.flyHome()
+              } else {
+                selectRef.current(tr.ids[tr.idx], true)
+              }
+            }
+          }
+
+          // Flying over a practice discovers it.
+          if (frame % 12 === 0 && map.getZoom() >= DISCOVER_ZOOM && found.current.size < s.valid.length) {
+            const c = map.project(map.getCenter())
+            for (const p of s.valid) {
+              if (found.current.has(p.id)) continue
+              const q = map.project([p.lng, p.lat])
+              if (Math.hypot(q.x - c.x, q.y - c.y) < DISCOVER_PX) {
+                fx.current.discover(p.id)
+                break
+              }
+            }
+          }
+          if (now < growUntil.current + 50) rebuildBeamsRef.current()
+
+          drawRadar(radarRef.current, map, s.valid, s.center ?? null, s.selectedId, found.current, now)
           if (s.reduced) return
+
+          if (bursts.current.length) {
+            bursts.current = bursts.current.filter((b) => now - b.at < BURST_MS)
+            const feats: GeoJSON.Feature[] = []
+            for (const b of bursts.current) {
+              for (const delay of [0, 220]) {
+                const p = clamp01((now - b.at - delay) / (BURST_MS - delay))
+                if (p <= 0) continue
+                feats.push({
+                  type: "Feature",
+                  properties: { color: b.color, r: 10 + easeOut(p) * 90, o: 0.9 * (1 - p) },
+                  geometry: { type: "Point", coordinates: [b.lng, b.lat] },
+                })
+              }
+            }
+            ;(map.getSource("sm-bursts") as GeoJSONSource | undefined)?.setData(fc(feats))
+          }
           const ls = linksRef.current
           const an = anim.current
           const stagger = Math.min(45, 2600 / Math.max(ls.length, 1))
@@ -605,6 +808,11 @@ export default function SignalMap({
   useEffect(() => {
     if (!ready) return
     if (firstData.current) { firstData.current = false; return }
+    for (const id of [...found.current]) {
+      if (!byId.has(id)) { found.current.delete(id); foundAt.current.delete(id) }
+    }
+    setFoundCount(found.current.size)
+    stopTour()
     startReveal(500)
     syncData()
     flyHome()
@@ -635,6 +843,36 @@ export default function SignalMap({
     flyHome()
   }
 
+  const toggleSound = () => {
+    const next = !sound
+    setSound(next)
+    live.current.sound = next
+    if (next) {
+      unlockAudio()
+      playCue("select")
+    }
+  }
+
+  // Flight keys work once the map (or any control on it) has focus.
+  const typing = (t: EventTarget) => t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (typing(e.target) || e.metaKey || e.ctrlKey || e.altKey) return
+    const key = e.key.toLowerCase()
+    if (key === "t" && !e.repeat) { toggleTour(); return }
+    if (key === "escape") { select(null); return }
+    if (!FLY_KEYS.has(key)) return
+    e.preventDefault()
+    keys.current.add(key)
+    if (key !== "shift") {
+      setOrbit(false)
+      stopTour()
+    }
+  }
+  const onKeyUp = (e: React.KeyboardEvent) => {
+    keys.current.delete(e.key.toLowerCase())
+  }
+  const releaseKeys = () => keys.current.clear()
+
   if (failed) {
     return (
       <div className={`rounded-2xl border border-slate-700 bg-slate-800/50 p-12 text-center ${className}`}>
@@ -651,6 +889,9 @@ export default function SignalMap({
       ref={wrapRef}
       className={`signal-map relative overflow-hidden rounded-2xl border border-cyan-400/25 bg-[#040813] ${className}`}
       style={{ height: fullscreen ? "100vh" : height }}
+      onKeyDown={onKeyDown}
+      onKeyUp={onKeyUp}
+      onBlur={releaseKeys}
     >
       {/* MapLibre's own CSS forces position: relative, so size this with width and height. */}
       <div ref={containerRef} style={{ width: "100%", height: "100%" }} />
@@ -683,6 +924,18 @@ export default function SignalMap({
             <span className="sm-live-dot" />
             {valid.length} {valid.length === 1 ? "practice" : "practices"} in range
           </button>
+          {valid.length > 0 && (
+            <span className="hidden items-center gap-2 border-l border-cyan-400/25 pl-3 sm:flex" title="Fly over or click a practice to discover it">
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-300">Explored</span>
+              <span className="h-1.5 w-20 overflow-hidden rounded-full bg-white/10">
+                <span
+                  className="block h-full rounded-full bg-emerald-400 transition-[width] duration-500"
+                  style={{ width: `${(foundCount / valid.length) * 100}%`, boxShadow: "0 0 8px #34d399" }}
+                />
+              </span>
+              <span className="font-mono text-sm font-bold text-emerald-300">{foundCount}/{valid.length}</span>
+            </span>
+          )}
         </div>
         <div className="sm-panel hidden px-3 py-2 md:block">
           <span ref={readoutRef} className="font-mono text-xs text-cyan-200/80">
@@ -776,6 +1029,30 @@ export default function SignalMap({
         </div>
       )}
 
+      {/* Discovery banner */}
+      {toast && (
+        <div key={toast.key} className="sm-panel sm-toast pointer-events-none absolute left-1/2 top-16 z-10 px-4 py-2 text-center" role="status">
+          <span className="block text-xs font-bold uppercase tracking-[0.2em] text-emerald-300">{toast.title}</span>
+          {toast.sub && <span className="block max-w-[280px] truncate text-base font-bold text-white">{toast.sub}</span>}
+        </div>
+      )}
+
+      {/* Radar: every practice relative to where the camera is looking */}
+      {!listOpen && (
+        <div className="sm-panel sm-radar absolute bottom-14 left-3 z-10 hidden sm:left-4 md:block" aria-hidden>
+          <canvas ref={radarRef} style={{ width: RADAR_PX, height: RADAR_PX }} />
+        </div>
+      )}
+
+      {/* Flight keys */}
+      <div className="sm-panel pointer-events-none absolute bottom-3 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 px-3 py-2 text-xs font-semibold text-slate-300 xl:flex">
+        <span><kbd className="sm-key">W</kbd><kbd className="sm-key">A</kbd><kbd className="sm-key">S</kbd><kbd className="sm-key">D</kbd> fly</span>
+        <span><kbd className="sm-key">Q</kbd><kbd className="sm-key">E</kbd> turn</span>
+        <span><kbd className="sm-key">R</kbd><kbd className="sm-key">F</kbd> tilt</span>
+        <span><kbd className="sm-key">Shift</kbd> boost</span>
+        <span><kbd className="sm-key">T</kbd> tour</span>
+      </div>
+
       {/* Legend */}
       <div className="sm-panel absolute bottom-3 left-3 z-10 hidden items-center gap-3 px-3 py-2 sm:left-4 sm:flex">
         {LEGEND.map((l) => (
@@ -788,6 +1065,12 @@ export default function SignalMap({
 
       {/* Camera controls */}
       <div className="absolute bottom-10 right-3 z-10 flex flex-col gap-1.5 sm:right-4">
+        <CtrlButton label={touring ? "Stop tour" : "Tour the top matches"} active={touring} onClick={toggleTour}>
+          {touring ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+        </CtrlButton>
+        <CtrlButton label={sound ? "Sound off" : "Sound on"} active={sound} onClick={toggleSound}>
+          {sound ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+        </CtrlButton>
         <CtrlButton label="Zoom in" onClick={() => mapRef.current?.zoomIn()}><Plus className="h-4 w-4" /></CtrlButton>
         <CtrlButton label="Zoom out" onClick={() => mapRef.current?.zoomOut()}><Minus className="h-4 w-4" /></CtrlButton>
         <CtrlButton label={orbit ? "Stop orbit" : "Orbit camera"} active={orbit} onClick={() => { if (!tilted) toggleTilt(); setOrbit((v) => !v) }}>
@@ -803,6 +1086,90 @@ export default function SignalMap({
       </div>
     </div>
   )
+}
+
+/** Draws the radar. Up is the way the camera faces; the centre is where it is looking. */
+function drawRadar(
+  canvas: HTMLCanvasElement | null,
+  map: MLMap,
+  points: SignalMapPoint[],
+  home: { lat: number; lng: number } | null,
+  selectedId: string | null,
+  found: Set<string>,
+  now: number,
+) {
+  if (!canvas) return
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const size = RADAR_PX * dpr
+  if (canvas.width !== size) { canvas.width = size; canvas.height = size }
+  const g = canvas.getContext("2d")
+  if (!g) return
+  const mid = size / 2
+  const rad = mid - 6 * dpr
+  g.clearRect(0, 0, size, size)
+
+  // Range covers the whole network measured from its home point.
+  const origin = home ?? points[0] ?? null
+  let range = 1500
+  if (origin) {
+    const kx = Math.cos((origin.lat * Math.PI) / 180) * 111320
+    for (const p of points) range = Math.max(range, Math.hypot((p.lng - origin.lng) * kx, (p.lat - origin.lat) * 111320) * 1.1)
+  }
+
+  g.strokeStyle = "rgba(34,211,238,0.22)"
+  g.lineWidth = dpr
+  for (const f of [1, 0.66, 0.33]) {
+    g.beginPath(); g.arc(mid, mid, rad * f, 0, Math.PI * 2); g.stroke()
+  }
+  g.beginPath(); g.moveTo(mid - rad, mid); g.lineTo(mid + rad, mid); g.moveTo(mid, mid - rad); g.lineTo(mid, mid + rad); g.stroke()
+
+  // Sweep
+  const sweep = (now / 1000) * 1.6
+  const grad = g.createConicGradient(sweep, mid, mid)
+  grad.addColorStop(0, "rgba(34,211,238,0)")
+  grad.addColorStop(0.85, "rgba(34,211,238,0)")
+  grad.addColorStop(1, "rgba(34,211,238,0.3)")
+  g.fillStyle = grad
+  g.beginPath(); g.arc(mid, mid, rad, 0, Math.PI * 2); g.fill()
+
+  const c = map.getCenter()
+  const th = (map.getBearing() * Math.PI) / 180
+  const cos = Math.cos(th), sin = Math.sin(th)
+  const kx = Math.cos((c.lat * Math.PI) / 180) * 111320
+  const place = (lng: number, lat: number): [number, number] => {
+    const dx = (lng - c.lng) * kx
+    const dy = (lat - c.lat) * 111320
+    let x = ((dx * cos - dy * sin) / range) * rad
+    let y = ((dx * sin + dy * cos) / range) * rad
+    const d = Math.hypot(x, y)
+    if (d > rad) { x = (x / d) * rad; y = (y / d) * rad }
+    return [mid + x, mid - y]
+  }
+
+  for (const p of points) {
+    const [x, y] = place(p.lng, p.lat)
+    const sel = p.id === selectedId
+    g.globalAlpha = found.has(p.id) || sel ? 1 : 0.45
+    g.fillStyle = sel ? "#ffffff" : scoreColor(p.score)
+    g.beginPath(); g.arc(x, y, (sel ? 4 : 2.6) * dpr, 0, Math.PI * 2); g.fill()
+  }
+  g.globalAlpha = 1
+  if (home) {
+    const [x, y] = place(home.lng, home.lat)
+    const r = 4.5 * dpr
+    g.fillStyle = "#ffffff"
+    g.beginPath(); g.moveTo(x, y - r); g.lineTo(x + r, y); g.lineTo(x, y + r); g.lineTo(x - r, y); g.closePath(); g.fill()
+  }
+
+  // North marker and the camera's own position.
+  g.fillStyle = "#a5f3fc"
+  g.font = `bold ${12 * dpr}px ui-sans-serif, system-ui, sans-serif`
+  g.textAlign = "center"
+  g.textBaseline = "middle"
+  g.fillText("N", mid - sin * (rad - 9 * dpr), mid - cos * (rad - 9 * dpr))
+  g.strokeStyle = "#ffffff"
+  g.lineWidth = 1.5 * dpr
+  g.beginPath(); g.moveTo(mid, mid - 7 * dpr); g.lineTo(mid + 5 * dpr, mid + 5 * dpr); g.lineTo(mid, mid + 2 * dpr); g.lineTo(mid - 5 * dpr, mid + 5 * dpr); g.closePath(); g.stroke()
 }
 
 function CtrlButton({

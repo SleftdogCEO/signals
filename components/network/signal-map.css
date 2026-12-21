@@ -145,6 +145,49 @@
   opacity: 0.6;
 }
 
+/* Game HUD: discovery banner, radar, key caps */
+.signal-map .sm-toast {
+  transform: translateX(-50%);
+  border-color: rgba(52, 211, 153, 0.6);
+  box-shadow: 0 0 28px -6px rgba(52, 211, 153, 0.8);
+  animation: sm-pop 2.8s ease-out both;
+}
+
+/* On wide screens the practice panel sits top right, so the banner moves left of centre. */
+@media (min-width: 900px) {
+  .signal-map .sm-toast {
+    left: 36%;
+  }
+}
+
+.signal-map .sm-radar {
+  border-radius: 9999px;
+  padding: 4px;
+  line-height: 0;
+}
+
+.signal-map .sm-key {
+  display: inline-block;
+  min-width: 22px;
+  margin-right: 3px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  background: rgba(34, 211, 238, 0.1);
+  color: #e0f2fe;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  text-align: center;
+}
+
+@keyframes sm-pop {
+  0% { opacity: 0; transform: translateX(-50%) translateY(-10px) scale(0.92); }
+  8% { opacity: 1; transform: translateX(-50%) translateY(0) scale(1.04); }
+  14% { transform: translateX(-50%) translateY(0) scale(1); }
+  85% { opacity: 1; }
+  100% { opacity: 0; transform: translateX(-50%) translateY(-6px) scale(1); }
+}
+
 @keyframes sm-scan {
   from { transform: translateY(-100%); }
   to { transform: translateY(340%); }
@@ -163,7 +206,8 @@
 @media (prefers-reduced-motion: reduce) {
   .signal-map .sm-scan,
   .signal-map .sm-live-dot,
-  .signal-map .sm-detail {
+  .signal-map .sm-detail,
+  .signal-map .sm-toast {
     animation: none;
   }
 }
