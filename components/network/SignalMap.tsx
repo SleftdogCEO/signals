@@ -46,7 +46,20 @@ interface SignalMapProps {
   height?: number
   /** Content of the side panel when a point is selected. */
   renderDetail?: (point: SignalMapPoint) => ReactNode
+  /** Extra HUD drawn inside the map, such as the guide's dialogue box. */
+  overlay?: ReactNode
+  /** Filled with handles so a parent can drive the camera. */
+  controls?: { current: SignalMapControls | null }
+  onSelect?: (id: string | null) => void
+  /** Pixels at the bottom covered by the overlay, kept clear when the camera frames things. */
+  bottomInset?: number
   className?: string
+}
+
+export interface SignalMapControls {
+  select: (id: string | null) => void
+  toggleTour: () => void
+  showAll: () => void
 }
 
 type LngLat = [number, number]
@@ -151,6 +164,10 @@ export default function SignalMap({
   centerLabel = "You",
   height = 680,
   renderDetail,
+  overlay,
+  controls,
+  onSelect,
+  bottomInset = 0,
   className = "",
 }: SignalMapProps) {
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -220,6 +237,9 @@ export default function SignalMap({
     anim.current.revealAt = performance.now() + delayMs
   }, [])
 
+  const onSelectRef = useRef(onSelect)
+  onSelectRef.current = onSelect
+
   // Game layer: discovery, keyboard flight, guided tour.
   const found = useRef(new Set<string>())
   const foundAt = useRef(new Map<string, number>())
@@ -243,8 +263,8 @@ export default function SignalMap({
 
   const sidePadding = useCallback(() => {
     const w = wrapRef.current?.clientWidth ?? 0
-    return w >= 900 ? { top: 0, bottom: 0, left: 0, right: 380 } : { top: 0, bottom: 260, left: 0, right: 0 }
-  }, [])
+    return w >= 900 ? { top: 0, bottom: bottomInset, left: 0, right: 380 } : { top: 0, bottom: 260, left: 0, right: 0 }
+  }, [bottomInset])
 
   /** Light beams are rebuilt as you zoom so they stay the same size on screen. */
   const rebuildBeams = useCallback(() => {
@@ -340,12 +360,23 @@ export default function SignalMap({
     const coords: LngLat[] = valid.map((p) => [p.lng, p.lat])
     if (center) coords.push([center.lng, center.lat])
     if (!coords.length) return
+    if (!valid.length && center) {
+      // Nothing to frame yet: hold a wide view of the home area.
+      live.current.flying = true
+      map.once("moveend", () => { live.current.flying = false })
+      map.flyTo({ center: [center.lng, center.lat], zoom: 10.8, pitch: 55, bearing: -18, duration: reduced ? 0 : intro ? 4200 : 1800, essential: true })
+      return
+    }
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
     for (const [x, y] of coords) {
       minX = Math.min(minX, x); maxX = Math.max(maxX, x)
       minY = Math.min(minY, y); maxY = Math.max(maxY, y)
     }
-    const cam = map.cameraForBounds([[minX, minY], [maxX, maxY]], { padding: 90, maxZoom: 14.5 })
+    const inset = (wrapRef.current?.clientWidth ?? 0) >= 900 ? bottomInset : 0
+    const cam = map.cameraForBounds([[minX, minY], [maxX, maxY]], {
+      padding: { top: 90, left: 90, right: 90, bottom: 90 + inset },
+      maxZoom: 14.5,
+    })
     live.current.flying = true
     map.once("moveend", () => { live.current.flying = false })
     map.flyTo({
@@ -354,16 +385,17 @@ export default function SignalMap({
       zoom: Math.min((cam?.zoom ?? 12) + 0.35, 15),
       pitch: 58,
       bearing: -18,
-      padding: { top: 0, bottom: 0, left: 0, right: 0 },
+      padding: { top: 0, bottom: inset, left: 0, right: 0 },
       duration: reduced ? 0 : intro ? 4200 : 1800,
       essential: true,
     })
-  }, [])
+  }, [bottomInset])
 
   const select = useCallback((id: string | null, fromTour = false) => {
     if (!fromTour) stopTour()
     setSelectedId(id)
     live.current.selectedId = id
+    onSelectRef.current?.(id)
     if (id && !discover(id)) cue("select")
     rebuildBeams()
     const map = mapRef.current
@@ -842,6 +874,7 @@ export default function SignalMap({
     setTilted(true)
     flyHome()
   }
+  if (controls) controls.current = { select: (id) => select(id), toggleTour, showAll: reset }
 
   const toggleSound = () => {
     const next = !sound
@@ -1044,8 +1077,10 @@ export default function SignalMap({
         </div>
       )}
 
+      {overlay}
+
       {/* Flight keys */}
-      <div className="sm-panel pointer-events-none absolute bottom-3 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 px-3 py-2 text-xs font-semibold text-slate-300 xl:flex">
+      <div className={`sm-panel pointer-events-none absolute bottom-3 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 px-3 py-2 text-xs font-semibold text-slate-300 ${overlay ? "" : "xl:flex"}`}>
         <span><kbd className="sm-key">W</kbd><kbd className="sm-key">A</kbd><kbd className="sm-key">S</kbd><kbd className="sm-key">D</kbd> fly</span>
         <span><kbd className="sm-key">Q</kbd><kbd className="sm-key">E</kbd> turn</span>
         <span><kbd className="sm-key">R</kbd><kbd className="sm-key">F</kbd> tilt</span>
