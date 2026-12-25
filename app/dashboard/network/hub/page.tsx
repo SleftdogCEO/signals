@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState, Suspense } from "react"
+import { useEffect, useMemo, useState, Suspense } from "react"
 import { useAuth } from "@/context/AuthContext"
 import { useRouter, useSearchParams } from "next/navigation"
 import { motion, AnimatePresence } from "framer-motion"
@@ -43,36 +43,16 @@ import {
 } from "lucide-react"
 import Link from "next/link"
 import { toast } from "sonner"
-import { GoogleMap, useJsApiLoader, Marker, InfoWindow } from "@react-google-maps/api"
+import dynamic from "next/dynamic"
+import type { SignalMapPoint } from "@/components/network/SignalMap"
 
-const GOOGLE_MAPS_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || ""
+// 3D network map (MapLibre + OpenFreeMap). Loaded in the browser only.
+const SignalMap = dynamic(() => import("@/components/network/SignalMap"), { ssr: false })
 
-const mapContainerStyle = {
-  width: "100%",
-  height: "100%"
-}
+
 
 // Minimal dark map: just land, subdued roads, and water for orientation. All
 // the busy POI/business/transit/road labels are stripped so only our referral
-// partner pins read on the map.
-const darkMapStyle = [
-  { elementType: "geometry", stylers: [{ color: "#0f172a" }] },
-  { elementType: "labels.text.stroke", stylers: [{ color: "#0f172a" }] },
-  { elementType: "labels.text.fill", stylers: [{ color: "#475569" }] },
-  // Strip the clutter.
-  { featureType: "poi", stylers: [{ visibility: "off" }] },
-  { featureType: "transit", stylers: [{ visibility: "off" }] },
-  { featureType: "road", elementType: "labels", stylers: [{ visibility: "off" }] },
-  { featureType: "road", elementType: "labels.icon", stylers: [{ visibility: "off" }] },
-  { featureType: "administrative", elementType: "geometry", stylers: [{ visibility: "off" }] },
-  { featureType: "administrative.land_parcel", stylers: [{ visibility: "off" }] },
-  { featureType: "administrative.neighborhood", stylers: [{ visibility: "off" }] },
-  { featureType: "water", elementType: "labels.text", stylers: [{ visibility: "off" }] },
-  // Keep subtle geometry for orientation only.
-  { featureType: "road", elementType: "geometry", stylers: [{ color: "#1e293b" }] },
-  { featureType: "road.highway", elementType: "geometry", stylers: [{ color: "#334155" }] },
-  { featureType: "water", elementType: "geometry", stylers: [{ color: "#0b1220" }] },
-]
 
 // Types
 interface Post {
@@ -176,205 +156,113 @@ function HubNetworkMap({
   hasAccess: boolean
   userName: string
 }) {
-  const { isLoaded } = useJsApiLoader({
-    id: "google-map-script",
-    googleMapsApiKey: GOOGLE_MAPS_API_KEY
-  })
-
-  const [selectedProvider, setSelectedProvider] = useState<PartnerMatch | null>(null)
-  const [map, setMap] = useState<google.maps.Map | null>(null)
-  const [showUserInfo, setShowUserInfo] = useState(true)
-
-  const center = centerCoordinates || { lat: 39.8283, lng: -98.5795 }
-  const matchesWithCoords = matches.filter((m) => m.coordinates)
-
-  useEffect(() => {
-    if (map && matchesWithCoords.length > 0) {
-      const bounds = new google.maps.LatLngBounds()
-      matchesWithCoords.forEach((match) => {
-        if (match.coordinates) {
-          bounds.extend({ lat: match.coordinates.lat, lng: match.coordinates.lng })
-        }
-      })
-      // Keep the user's own location in view too.
-      if (centerCoordinates) bounds.extend(centerCoordinates)
-      map.fitBounds(bounds, { top: 50, right: 50, bottom: 50, left: 50 })
-      const listener = google.maps.event.addListenerOnce(map, 'bounds_changed', () => {
-        const currentZoom = map.getZoom()
-        if (currentZoom && currentZoom > 14) {
-          map.setZoom(14)
-        }
-      })
-    }
-  }, [map, matchesWithCoords])
-
-  if (!GOOGLE_MAPS_API_KEY) {
-    return (
-      <div className="rounded-2xl border border-slate-700 bg-slate-800/50 p-12 text-center">
-        <MapIcon className="w-16 h-16 text-slate-600 mx-auto mb-4" />
-        <h3 className="text-xl font-bold text-white mb-2">Map View Coming Soon</h3>
-        <p className="text-slate-400">The interactive map is being configured.</p>
-      </div>
-    )
-  }
-
-  if (!isLoaded) {
-    return (
-      <div className="rounded-2xl border border-slate-700 bg-slate-800/50 h-[700px] flex items-center justify-center">
-        <Loader2 className="w-8 h-8 text-blue-400 animate-spin" />
-      </div>
-    )
-  }
+  const points = useMemo<SignalMapPoint[]>(
+    () =>
+      matches
+        .filter((m) => m.coordinates)
+        .map((m) => ({
+          id: m.id,
+          name: m.practice_name,
+          subtitle: m.specialty,
+          lat: m.coordinates!.lat,
+          lng: m.coordinates!.lng,
+          score: m.match_score
+        })),
+    [matches]
+  )
+  const byId = useMemo(() => new Map(matches.map((m) => [m.id, m])), [matches])
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      className="rounded-2xl overflow-hidden border border-slate-700"
-      style={{ height: "700px" }}
-    >
-      <GoogleMap
-        mapContainerStyle={mapContainerStyle}
-        center={center}
-        zoom={12}
-        onLoad={(mapInstance) => setMap(mapInstance)}
-        options={{
-          styles: darkMapStyle,
-          disableDefaultUI: false,
-          clickableIcons: false,
-          zoomControl: true,
-          mapTypeControl: false,
-          streetViewControl: false,
-          fullscreenControl: true
-        }}
-      >
-        {/* The user's own location ("you are here") */}
-        {centerCoordinates && (
-          <Marker
-            position={center}
-            zIndex={9999}
-            onClick={() => setShowUserInfo(true)}
-            icon={{
-              path: google.maps.SymbolPath.CIRCLE,
-              scale: 9,
-              fillColor: "#2563eb",
-              fillOpacity: 1,
-              strokeColor: "#ffffff",
-              strokeWeight: 4
-            }}
-          />
+    <SignalMap
+      points={points}
+      center={centerCoordinates}
+      centerLabel={userName === "You" ? "You" : `${userName} (You)`}
+      height={700}
+      renderDetail={(point) => {
+        const selectedProvider = byId.get(point.id)
+        if (!selectedProvider) return null
+        return (
+    <div className="p-4 pr-9 text-white">
+      <h3 className="font-bold text-lg leading-snug mb-2">
+        {selectedProvider.practice_name}
+      </h3>
+      <div className="flex items-center gap-2 mb-3 flex-wrap">
+        <span className="px-2.5 py-0.5 bg-blue-500/15 text-blue-300 text-xs font-semibold rounded-full border border-blue-500/25">
+          {selectedProvider.specialty}
+        </span>
+        {selectedProvider.why_match?.[0] && (
+          <span className="flex items-center gap-1 text-xs text-slate-400">
+            <MapPin className="w-3 h-3" />
+            {selectedProvider.why_match[0]}
+          </span>
         )}
-        {centerCoordinates && showUserInfo && (
-          <InfoWindow position={center} onCloseClick={() => setShowUserInfo(false)}>
-            <div style={{ padding: "4px 8px", fontWeight: 700, color: "#f8fafc", fontSize: "14px" }}>
-              {userName} <span style={{ fontWeight: 500, color: "#60a5fa" }}>(You)</span>
-            </div>
-          </InfoWindow>
+        {selectedProvider.rating && (
+          <span className="flex items-center gap-1 text-xs text-slate-400">
+            <Star className="w-3 h-3 text-amber-400 fill-amber-400" />
+            {selectedProvider.rating}
+          </span>
         )}
+      </div>
 
-        {matchesWithCoords.map((match, index) => (
-          <Marker
-            key={match.id}
-            position={{ lat: match.coordinates!.lat, lng: match.coordinates!.lng }}
-            onClick={() => setSelectedProvider(match)}
-            icon={{
-              path: google.maps.SymbolPath.CIRCLE,
-              scale: 12,
-              fillColor: index % 6 === 0 ? "#3b82f6" : index % 6 === 1 ? "#8b5cf6" : index % 6 === 2 ? "#10b981" : index % 6 === 3 ? "#f43f5e" : index % 6 === 4 ? "#f59e0b" : "#6366f1",
-              fillOpacity: 1,
-              strokeColor: "#ffffff",
-              strokeWeight: 3
-            }}
-          />
-        ))}
+      {selectedProvider.why_match && selectedProvider.why_match.length > 1 && (
+        <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3 mb-3 space-y-1.5">
+          <p className="text-xs uppercase tracking-wide text-emerald-400 font-semibold">
+            Why you&apos;re a mutual fit
+          </p>
+          {selectedProvider.why_match.slice(1).map((reason, i) => (
+            <p key={i} className="text-sm text-slate-300 leading-snug flex items-start gap-1.5">
+              <span className="text-emerald-400 font-bold mt-px">{i === 0 ? "→" : "←"}</span>
+              {reason}
+            </p>
+          ))}
+        </div>
+      )}
 
-        {selectedProvider && selectedProvider.coordinates && (
-          <InfoWindow
-            position={{ lat: selectedProvider.coordinates.lat, lng: selectedProvider.coordinates.lng }}
-            onCloseClick={() => setSelectedProvider(null)}
+      {selectedProvider.address && (
+        <div className="flex items-start gap-1.5 mb-3 text-slate-400 text-xs leading-snug">
+          <MapPin className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+          {selectedProvider.address}
+        </div>
+      )}
+
+      {hasAccess ? (
+        <div className="space-y-2 pt-3 border-t border-white/10">
+          {selectedProvider.phone && (
+            <a
+              href={`tel:${selectedProvider.phone}`}
+              className="flex items-center gap-2 text-sm text-slate-300 hover:text-emerald-400"
+            >
+              <Phone className="w-4 h-4" />
+              {selectedProvider.phone}
+            </a>
+          )}
+          {selectedProvider.website && (
+            <a
+              href={selectedProvider.website}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-2 text-sm text-slate-300 hover:text-blue-400"
+            >
+              <Globe className="w-4 h-4" />
+              Visit Website
+            </a>
+          )}
+        </div>
+      ) : (
+        <div className="pt-3 border-t border-white/10">
+          <Link
+            href="/dashboard/network/upgrade"
+            className="flex items-center justify-center gap-2 w-full px-4 py-2 bg-gradient-to-r from-blue-500 to-cyan-500 text-white text-sm font-bold rounded-lg hover:from-blue-400 hover:to-cyan-400"
           >
-            <div className="w-[330px] max-w-[80vw] p-4 pr-7 text-white">
-              <h3 className="font-bold text-lg leading-snug mb-2">
-                {selectedProvider.practice_name}
-              </h3>
-              <div className="flex items-center gap-2 mb-3 flex-wrap">
-                <span className="px-2.5 py-0.5 bg-blue-500/15 text-blue-300 text-xs font-semibold rounded-full border border-blue-500/25">
-                  {selectedProvider.specialty}
-                </span>
-                {selectedProvider.why_match?.[0] && (
-                  <span className="flex items-center gap-1 text-xs text-slate-400">
-                    <MapPin className="w-3 h-3" />
-                    {selectedProvider.why_match[0]}
-                  </span>
-                )}
-                {selectedProvider.rating && (
-                  <span className="flex items-center gap-1 text-xs text-slate-400">
-                    <Star className="w-3 h-3 text-amber-400 fill-amber-400" />
-                    {selectedProvider.rating}
-                  </span>
-                )}
-              </div>
-
-              {selectedProvider.why_match && selectedProvider.why_match.length > 1 && (
-                <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3 mb-3 space-y-1.5">
-                  <p className="text-[11px] uppercase tracking-wide text-emerald-400 font-semibold">
-                    Why you&apos;re a mutual fit
-                  </p>
-                  {selectedProvider.why_match.slice(1).map((reason, i) => (
-                    <p key={i} className="text-[13px] text-slate-300 leading-snug flex items-start gap-1.5">
-                      <span className="text-emerald-400 font-bold mt-px">{i === 0 ? "→" : "←"}</span>
-                      {reason}
-                    </p>
-                  ))}
-                </div>
-              )}
-
-              {selectedProvider.address && (
-                <div className="flex items-start gap-1.5 mb-3 text-slate-400 text-xs leading-snug">
-                  <MapPin className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                  {selectedProvider.address}
-                </div>
-              )}
-
-              {hasAccess ? (
-                <div className="space-y-2 pt-3 border-t border-white/10">
-                  {selectedProvider.phone && (
-                    <a
-                      href={`tel:${selectedProvider.phone}`}
-                      className="flex items-center gap-2 text-sm text-slate-300 hover:text-emerald-400"
-                    >
-                      <Phone className="w-4 h-4" />
-                      {selectedProvider.phone}
-                    </a>
-                  )}
-                  {selectedProvider.website && (
-                    <a
-                      href={selectedProvider.website}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-2 text-sm text-slate-300 hover:text-blue-400"
-                    >
-                      <Globe className="w-4 h-4" />
-                      Visit Website
-                    </a>
-                  )}
-                </div>
-              ) : (
-                <div className="pt-3 border-t border-white/10">
-                  <Link
-                    href="/dashboard/network/upgrade"
-                    className="flex items-center justify-center gap-2 w-full px-4 py-2 bg-gradient-to-r from-blue-500 to-cyan-500 text-white text-sm font-bold rounded-lg hover:from-blue-400 hover:to-cyan-400"
-                  >
-                    <Lock className="w-4 h-4" />
-                    Unlock Contact Info
-                  </Link>
-                </div>
-              )}
-            </div>
-          </InfoWindow>
-        )}
-      </GoogleMap>
-    </motion.div>
+            <Lock className="w-4 h-4" />
+            Unlock Contact Info
+          </Link>
+        </div>
+      )}
+    </div>
+        )
+      }}
+    />
   )
 }
 
